@@ -1,6 +1,9 @@
 #include "matlab_ldl_linsys.h"
 #include <string.h>
 
+static scs_int plain_solve(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                           scs_float tol);
+
 const char *scs_get_lin_sys_method(void) {
   return "sparse-direct-matlab-ldl";
 }
@@ -234,6 +237,10 @@ static scs_int matlab_ldl_factor(ScsLinSysWork *p) {
 
   /* Build full symmetric MATLAB sparse from upper-triangular C CSC */
   K_sym = scs_to_mxsparse_symmetric(p->kkt);
+  if (!K_sym) {
+    scs_printf("Error allocating the KKT matrix for MATLAB ldl().\n");
+    return -1;
+  }
 
   /* [L, D, perm] = ldl(K_sym, 'vector') */
   rhs[0] = K_sym;
@@ -254,6 +261,7 @@ static scs_int matlab_ldl_factor(ScsLinSysWork *p) {
   {
     scs_int status = 0;
     if (extract_L(p, lhs[0]) < 0) {
+      scs_printf("Error allocating the L factor of MATLAB ldl().\n");
       status = -1;
     } else {
       extract_D(p, lhs[1]);
@@ -366,16 +374,33 @@ ScsLinSysWork *scs_init_lin_sys_work(const ScsMatrix *A, const ScsMatrix *P,
     return SCS_NULL;
   }
 
+  /* The warm start, refinement and residual of scs_solve_lin_sys are SCS's
+   * shared routine around plain_solve, as for SCS's own direct solvers: its
+   * multiplies by K use SCS's products with A, P and diag_r (kept, not
+   * copied; SCS writes each new R into this same diag_r). */
+  if (SCS(lin_sys_shared_init)(&p->sh, A, P, diag_r, 0, plain_solve,
+                               SCS_NULL, SCS_NULL) != 0) {
+    scs_free_lin_sys_work(p);
+    return SCS_NULL;
+  }
+
   return p;
 }
 
-/* Solve the KKT system using cached LDL factors.
- * K(p,p) = L*D*L' => K = P'*L*D*L'*P.
- * Solution overwrites b. */
-scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
-                          scs_float tol) {
+/* The plain solve K x = b with the cached LDL factors, solution stored in b
+ * (s and tol unused: a direct solve).
+ * K(p,p) = L*D*L' => K = P'*L*D*L'*P. */
+static scs_int plain_solve(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                           scs_float tol) {
   scs_int n_plus_m = p->n + p->m;
   scs_int i;
+  (void)s;
+  (void)tol;
+
+  if (!p->L) {
+    /* no factors: the last factorization could not store L */
+    return -1;
+  }
 
   /* Permute: bp = b(perm) */
   for (i = 0; i < n_plus_m; i++) {
@@ -399,11 +424,29 @@ scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
   return 0;
 }
 
+/* The warm start, refinement and residual around plain_solve, with the
+ * semantics of scs_solve_lin_sys in scs/include/linsys.h (SCS 3.4.0): given
+ * s, the correction form s + K^{-1}(b - K s) if that residual is below
+ * ||b||_inf, else the plain solve; then up to max_refine_steps refinement
+ * steps toward tol; and the residual in *res if res is not SCS_NULL. */
+scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                          scs_float tol, scs_int max_refine_steps,
+                          scs_float *res) {
+  return SCS(lin_sys_shared_solve)(&p->sh, p, b, s, tol, max_refine_steps,
+                                   res);
+}
+
 /* Update diagonal of R in the KKT matrix and refactorize.
  * Only the diagonal values change — the sparsity pattern is unchanged.
  * Despite this, matlab_ldl_factor recomputes the AMD permutation because
  * MATLAB's ldl() does not accept a pre-computed permutation (see comment
- * in matlab_ldl_factor for alternatives). */
+ * in matlab_ldl_factor for alternatives).
+ *
+ * Returns 0, or -1 if the factorization failed (ldl() raised an error, or
+ * L could not be stored), after printing why. The
+ * workspace can then take another update: SCS goes back to the previous R,
+ * writes it into diag_r and calls this again, which refactorizes from the
+ * KKT values written here. */
 scs_int scs_update_lin_sys_diag_r(ScsLinSysWork *p, const scs_float *diag_r) {
   scs_int i;
 
@@ -433,6 +476,7 @@ void scs_free_lin_sys_work(ScsLinSysWork *p) {
     scs_free(p->bp);
     scs_free(p->diag_r_idxs);
     scs_free(p->diag_p);
+    SCS(lin_sys_shared_free)(&p->sh);
     scs_free(p);
   }
 }
