@@ -367,11 +367,14 @@ jobs:
         # SCS 3.4.0's cuDSS backend includes cublas_v2.h and cusparse.h and
         # links cuBLAS and cuSPARSE. cuda-cccl: SCS's own GPU CI (gpu.yml)
         # needs it for <nv/target>, which cuda_fp16.h reaches for.
+        # libnvjitlink: not used directly, but libcusparse.so records it as
+        # a dependency (SCS's gpu.yml installs it for that reason), and the
+        # dependency-closure step below fails on any library ldd cannot find.
         run: |
           wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update
-          sudo apt-get install -y cuda-cudart-dev-12-6 cuda-crt-12-6 cuda-cccl-12-6 libcublas-dev-12-6 libcusparse-dev-12-6 cuda-toolkit-12-6-config-common cuda-toolkit-12-config-common cuda-toolkit-config-common
+          sudo apt-get install -y cuda-cudart-dev-12-6 cuda-crt-12-6 cuda-cccl-12-6 libcublas-dev-12-6 libcusparse-dev-12-6 libnvjitlink-dev-12-6 cuda-toolkit-12-6-config-common cuda-toolkit-12-config-common cuda-toolkit-config-common
           echo "SCS_CUDA_PATH=/usr/local/cuda-12.6" >> "$GITHUB_ENV"
 
       - name: Install cuDSS
