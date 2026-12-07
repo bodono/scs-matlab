@@ -203,5 +203,30 @@ classdef matlab_ldl < matlab.unittest.TestCase
                 'matlab_ldl and qdldl should match on mixed cone problems')
             testCase.verifyEqual(y1, y2, 'AbsTol', 1e-3)
         end
+
+        function test_non_psd_p_refused(testCase)
+            % SCS's direct solvers refuse a KKT matrix with fewer than n
+            % positive eigenvalues (P not PSD) at every factorization;
+            % the MATLAB LDL backend counts the eigenvalue signs of ldl's
+            % D to do the same, so scs fails at setup as with qdldl. The
+            % problem of SCS's C test test_non_psd_p: P = diag(-10, 1)
+            % over the box -1 <= x <= 1, not convex.
+            data.A = sparse([1 0; 0 1; -1 0; 0 -1]);
+            data.b = ones(4, 1);
+            data.c = ones(2, 1);
+            data.P = sparse(diag([-10, 1]));
+            K.l = 4;
+            pars.verbose = 0;
+            pars.max_iters = 100;
+
+            [~, ~, ~, info1] = scs(data, K, pars);
+            testCase.verifyEqual(info1.status, 'failure', ...
+                'matlab_ldl should refuse a P that is not PSD')
+
+            pars.use_qdldl = true;
+            [~, ~, ~, info2] = scs(data, K, pars);
+            testCase.verifyEqual(info2.status, 'failure', ...
+                'qdldl should refuse a P that is not PSD')
+        end
     end
 end

@@ -217,6 +217,68 @@ static void extract_perm(ScsLinSysWork *p, const mxArray *perm_mx) {
   }
 }
 
+/* The inertia check of every factorization: at setup and after each
+ * refactorization at an update of R, as the direct solvers of SCS 3.4.0
+ * (QDLDL, dense, Apple Accelerate, MKL Pardiso, cuDSS) check at every
+ * factorization (scs_update_lin_sys_diag_r in scs/include/linsys.h).
+ *
+ * What it checks. K = [R_x + P, A'; A, -R_y] with R > 0 has n positive
+ * eigenvalues exactly when R_x + P + A' R_y^{-1} A is positive definite,
+ * which holds whenever P is PSD; then the other m are negative. Fewer than n
+ * positive eigenvalues means that K is not quasi-definite (P is not PSD), so
+ * the factorization fails: at setup SCS stops, and at a scale update SCS goes
+ * back to the previous R. Same rule as QDLDL's: more than n positive
+ * eigenvalues are not refused, and a P that is only mildly indefinite can
+ * pass. A singular block of D (or one that is not a number) fails too, as
+ * QDLDL refuses a zero pivot: diag_solve would divide by zero.
+ *
+ * How it counts. ldl() gives K(perm, perm) = L D L' with D block diagonal
+ * (1x1 and 2x2 blocks), so by Sylvester's law of inertia D has the
+ * eigenvalue signs of K. The blocks are found as diag_solve finds them. A 1x1
+ * block counts by the sign of its entry. A 2x2 block [a b; b d] has
+ * det = a d - b^2: det < 0 gives one positive and one negative eigenvalue,
+ * det > 0 two of the sign of a (a d > b^2 >= 0, so a and d share a sign).
+ * Cost: one pass over D per factorization. Returns 0, or -1 after printing
+ * the counts. */
+static scs_int check_inertia(const ScsLinSysWork *p) {
+  scs_int n_plus_m = p->n + p->m;
+  scs_int i = 0, pos = 0, neg = 0;
+  while (i < n_plus_m) {
+    if (i < n_plus_m - 1 && p->D_sub[i] != 0.0) {
+      scs_float a = p->D_diag[i], b = p->D_sub[i], d = p->D_diag[i + 1];
+      scs_float det = a * d - b * b;
+      if (det < 0) {
+        ++pos;
+        ++neg;
+      } else if (det > 0) {
+        if (a > 0) {
+          pos += 2;
+        } else if (a < 0) {
+          neg += 2;
+        }
+      }
+      i += 2;
+    } else {
+      if (p->D_diag[i] > 0) {
+        ++pos;
+      } else if (p->D_diag[i] < 0) {
+        ++neg;
+      }
+      i += 1;
+    }
+  }
+  if (pos < p->n || pos + neg < n_plus_m) {
+    scs_printf("MATLAB ldl: K has %li positive, %li negative and %li zero "
+               "(or not a number) eigenvalues; SCS needs n = %li positive "
+               "and none zero: R_x + P + A' R_y^-1 A is not positive "
+               "definite (P not PSD?)\n",
+               (long)pos, (long)neg, (long)(n_plus_m - pos - neg),
+               (long)p->n);
+    return -1;
+  }
+  return 0;
+}
+
 /* Factorize KKT matrix using MATLAB's ldl().
  * Calls [L, D, perm] = ldl(K_sym, 'vector') and extracts factors into C.
  * The KKT is stored as upper triangular in C; we build the full symmetric
@@ -266,6 +328,7 @@ static scs_int matlab_ldl_factor(ScsLinSysWork *p) {
     } else {
       extract_D(p, lhs[1]);
       extract_perm(p, lhs[2]);
+      status = check_inertia(p);
     }
 
     /* Clean up all MATLAB temporaries */
@@ -442,8 +505,8 @@ scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
  * MATLAB's ldl() does not accept a pre-computed permutation (see comment
  * in matlab_ldl_factor for alternatives).
  *
- * Returns 0, or -1 if the factorization failed (ldl() raised an error, or
- * L could not be stored), after printing why. The
+ * Returns 0, or -1 if the factorization failed (ldl() raised an error, L
+ * could not be stored, or the inertia check failed), after printing why. The
  * workspace can then take another update: SCS goes back to the previous R,
  * writes it into diag_r and calls this again, which refactorizes from the
  * KKT values written here. */
