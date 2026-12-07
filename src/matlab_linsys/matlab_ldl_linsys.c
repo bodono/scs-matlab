@@ -389,8 +389,10 @@ static void diag_solve(scs_int n, const scs_float *D_diag,
       x[i + 1] = (a * y1 - b * y0) / det;
       i += 2;
     } else {
-      /* 1x1 block */
-      x[i] /= D_diag[i];
+      /* 1x1 block: multiply by the reciprocal, as QDLDL_solve does
+       * (x * Dinv with Dinv = 1 / D), so that with the same factors this
+       * solve rounds as QDLDL's does. x / D can differ in the last bit. */
+      x[i] *= (scs_float)1 / D_diag[i];
       i += 1;
     }
   }
