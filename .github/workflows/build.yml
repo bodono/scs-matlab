@@ -171,6 +171,38 @@ jobs:
             !*.prj
             !*.mltbx
 
+      # Single precision (make_scs.m's SCS_USE_FLOAT option), built only in
+      # the Linux openmp job, whose MEX files are not uploaded, and only
+      # after its double-precision tests: the rebuild replaces the MEX
+      # files in matlab/. The MATLAB test suite's tolerances are set for
+      # double, so single precision is checked by this one solve only: a
+      # tiny LP (min x1 + 2 x2 with x1 + x2 = 1, x >= 0; solution (1, 0))
+      # at eps 1e-4 with the default backend must return status 'solved'.
+      # The MEX copies x, y and s from single-precision arrays, so every
+      # entry must also be a single-precision value: that confirms the
+      # solve ran the single-precision build.
+      - name: Build single precision and solve one LP
+        if: runner.os == 'Linux' && matrix.openmp == true
+        uses: matlab-actions/run-command@v3
+        with:
+          command: |
+            setenv('SCS_USE_FLOAT', 'true');
+            delete(fullfile('matlab', ['*.' mexext]));
+            make_scs;
+            addpath('matlab');
+            data.A = sparse([1 1; -1 0; 0 -1]);
+            data.b = [1; 0; 0];
+            data.c = [1; 2];
+            cones.z = 1;
+            cones.l = 2;
+            [x, y, s, info] = scs(data, cones, struct('eps_abs', 1e-4, 'eps_rel', 1e-4));
+            disp(info);
+            assert(strcmp(info.status, 'solved'), info.status);
+            v = [x; y; s];
+            assert(all(isfinite(v)), 'non-finite entry in the solution');
+            assert(isequal(double(single(v)), v), ...
+                'solution entries are not single-precision values: the MEX was not built with SFLOAT');
+
   package:
     name: Package .mltbx
     needs: build-and-test
