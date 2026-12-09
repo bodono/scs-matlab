@@ -96,6 +96,11 @@ static mxArray *workspace_id_to_mex(uint64_t id) {
 
 /* ======================== Helper functions ======================== */
 
+#ifdef SFLOAT
+/* Defined below with the other casts; parse_warm_start calls it first. */
+scs_float *cast_to_scs_float_arr(double *arr, scs_int len);
+#endif
+
 scs_int parse_warm_start(const mxArray *p_mex, scs_float **p, scs_int l) {
   if (p_mex == SCS_NULL) {
     *p = (scs_float *)scs_calloc(l, sizeof(scs_float));
