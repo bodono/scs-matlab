@@ -184,8 +184,8 @@ classdef matlab_ldl < matlab.unittest.TestCase
             % tolerance. The test used 1e-9 until SCS 3.3.2: with the 3.3.2
             % core the QDLDL solve of this problem ran to max_iters on Linux
             % and Windows CI, with x off by 2e-2 (Linux) and 4e-2 (Windows),
-            % while macOS and the 3.3.1 core solved it. That is tracked for
-            % the next SCS release.
+            % while macOS and the 3.3.1 core solved it. Since then the test
+            % runs at 1e-6.
             pars.eps_abs = 1e-6;
             pars.eps_rel = 1e-6;
             [x1, y1, ~, info1] = scs(data, K, pars);
