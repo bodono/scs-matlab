@@ -26,6 +26,8 @@ classdef cudss_build_config < matlab.unittest.TestCase
                 count(cmd, 'scs/linsys/cudss/direct/private.c'), 1);
             testCase.verifyTrue(contains(cmd, '-lcudss'));
             testCase.verifyTrue(contains(cmd, '-lcudart'));
+            % SCS 3.4.0's cuDSS backend multiplies by K with cuSPARSE
+            testCase.verifyTrue(contains(cmd, '-lcusparse'));
             % cuDSS supports only 32-bit SCS integers: the global
             % integer-width flag must be dropped from this backend's
             % command (a DLONG default must not leak through).

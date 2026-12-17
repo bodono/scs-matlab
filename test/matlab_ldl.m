@@ -184,8 +184,8 @@ classdef matlab_ldl < matlab.unittest.TestCase
             % tolerance. The test used 1e-9 until SCS 3.3.2: with the 3.3.2
             % core the QDLDL solve of this problem ran to max_iters on Linux
             % and Windows CI, with x off by 2e-2 (Linux) and 4e-2 (Windows),
-            % while macOS and the 3.3.1 core solved it. That is tracked for
-            % the next SCS release.
+            % while macOS and the 3.3.1 core solved it. Since then the test
+            % runs at 1e-6.
             pars.eps_abs = 1e-6;
             pars.eps_rel = 1e-6;
             [x1, y1, ~, info1] = scs(data, K, pars);
@@ -202,6 +202,31 @@ classdef matlab_ldl < matlab.unittest.TestCase
             testCase.verifyEqual(x1, x2, 'AbsTol', 1e-3, ...
                 'matlab_ldl and qdldl should match on mixed cone problems')
             testCase.verifyEqual(y1, y2, 'AbsTol', 1e-3)
+        end
+
+        function test_non_psd_p_refused(testCase)
+            % SCS's direct solvers refuse a KKT matrix with fewer than n
+            % positive eigenvalues (P not PSD) at every factorization;
+            % the MATLAB LDL backend counts the eigenvalue signs of ldl's
+            % D to do the same, so scs fails at setup as with qdldl. The
+            % problem of SCS's C test test_non_psd_p: P = diag(-10, 1)
+            % over the box -1 <= x <= 1, not convex.
+            data.A = sparse([1 0; 0 1; -1 0; 0 -1]);
+            data.b = ones(4, 1);
+            data.c = ones(2, 1);
+            data.P = sparse(diag([-10, 1]));
+            K.l = 4;
+            pars.verbose = 0;
+            pars.max_iters = 100;
+
+            [~, ~, ~, info1] = scs(data, K, pars);
+            testCase.verifyEqual(info1.status, 'failure', ...
+                'matlab_ldl should refuse a P that is not PSD')
+
+            pars.use_qdldl = true;
+            [~, ~, ~, info2] = scs(data, K, pars);
+            testCase.verifyEqual(info2.status, 'failure', ...
+                'qdldl should refuse a P that is not PSD')
         end
     end
 end

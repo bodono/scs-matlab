@@ -1,6 +1,9 @@
 #include "matlab_ldl_linsys.h"
 #include <string.h>
 
+static scs_int plain_solve(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                           scs_float tol);
+
 const char *scs_get_lin_sys_method(void) {
   return "sparse-direct-matlab-ldl";
 }
@@ -214,6 +217,68 @@ static void extract_perm(ScsLinSysWork *p, const mxArray *perm_mx) {
   }
 }
 
+/* The inertia check of every factorization: at setup and after each
+ * refactorization at an update of R, as the direct solvers of SCS 3.4.0
+ * (QDLDL, dense, Apple Accelerate, MKL Pardiso, cuDSS) check at every
+ * factorization (scs_update_lin_sys_diag_r in scs/include/linsys.h).
+ *
+ * What it checks. K = [R_x + P, A'; A, -R_y] with R > 0 has n positive
+ * eigenvalues exactly when R_x + P + A' R_y^{-1} A is positive definite,
+ * which holds whenever P is PSD; then the other m are negative. Fewer than n
+ * positive eigenvalues means that K is not quasi-definite (P is not PSD), so
+ * the factorization fails: at setup SCS stops, and at a scale update SCS goes
+ * back to the previous R. Same rule as QDLDL's: more than n positive
+ * eigenvalues are not refused, and a P that is only mildly indefinite can
+ * pass. A singular block of D (or one that is not a number) fails too, as
+ * QDLDL refuses a zero pivot: diag_solve would divide by zero.
+ *
+ * How it counts. ldl() gives K(perm, perm) = L D L' with D block diagonal
+ * (1x1 and 2x2 blocks), so by Sylvester's law of inertia D has the
+ * eigenvalue signs of K. The blocks are found as diag_solve finds them. A 1x1
+ * block counts by the sign of its entry. A 2x2 block [a b; b d] has
+ * det = a d - b^2: det < 0 gives one positive and one negative eigenvalue,
+ * det > 0 two of the sign of a (a d > b^2 >= 0, so a and d share a sign).
+ * Cost: one pass over D per factorization. Returns 0, or -1 after printing
+ * the counts. */
+static scs_int check_inertia(const ScsLinSysWork *p) {
+  scs_int n_plus_m = p->n + p->m;
+  scs_int i = 0, pos = 0, neg = 0;
+  while (i < n_plus_m) {
+    if (i < n_plus_m - 1 && p->D_sub[i] != 0.0) {
+      scs_float a = p->D_diag[i], b = p->D_sub[i], d = p->D_diag[i + 1];
+      scs_float det = a * d - b * b;
+      if (det < 0) {
+        ++pos;
+        ++neg;
+      } else if (det > 0) {
+        if (a > 0) {
+          pos += 2;
+        } else if (a < 0) {
+          neg += 2;
+        }
+      }
+      i += 2;
+    } else {
+      if (p->D_diag[i] > 0) {
+        ++pos;
+      } else if (p->D_diag[i] < 0) {
+        ++neg;
+      }
+      i += 1;
+    }
+  }
+  if (pos < p->n || pos + neg < n_plus_m) {
+    scs_printf("MATLAB ldl: K has %li positive, %li negative and %li zero "
+               "(or not a number) eigenvalues; SCS needs n = %li positive "
+               "and none zero: R_x + P + A' R_y^-1 A is not positive "
+               "definite (P not PSD?)\n",
+               (long)pos, (long)neg, (long)(n_plus_m - pos - neg),
+               (long)p->n);
+    return -1;
+  }
+  return 0;
+}
+
 /* Factorize KKT matrix using MATLAB's ldl().
  * Calls [L, D, perm] = ldl(K_sym, 'vector') and extracts factors into C.
  * The KKT is stored as upper triangular in C; we build the full symmetric
@@ -234,6 +299,10 @@ static scs_int matlab_ldl_factor(ScsLinSysWork *p) {
 
   /* Build full symmetric MATLAB sparse from upper-triangular C CSC */
   K_sym = scs_to_mxsparse_symmetric(p->kkt);
+  if (!K_sym) {
+    scs_printf("Error allocating the KKT matrix for MATLAB ldl().\n");
+    return -1;
+  }
 
   /* [L, D, perm] = ldl(K_sym, 'vector') */
   rhs[0] = K_sym;
@@ -254,10 +323,12 @@ static scs_int matlab_ldl_factor(ScsLinSysWork *p) {
   {
     scs_int status = 0;
     if (extract_L(p, lhs[0]) < 0) {
+      scs_printf("Error allocating the L factor of MATLAB ldl().\n");
       status = -1;
     } else {
       extract_D(p, lhs[1]);
       extract_perm(p, lhs[2]);
+      status = check_inertia(p);
     }
 
     /* Clean up all MATLAB temporaries */
@@ -318,8 +389,10 @@ static void diag_solve(scs_int n, const scs_float *D_diag,
       x[i + 1] = (a * y1 - b * y0) / det;
       i += 2;
     } else {
-      /* 1x1 block */
-      x[i] /= D_diag[i];
+      /* 1x1 block: multiply by the reciprocal, as QDLDL_solve does
+       * (x * Dinv with Dinv = 1 / D), so that with the same factors this
+       * solve rounds as QDLDL's does. x / D can differ in the last bit. */
+      x[i] *= (scs_float)1 / D_diag[i];
       i += 1;
     }
   }
@@ -366,16 +439,33 @@ ScsLinSysWork *scs_init_lin_sys_work(const ScsMatrix *A, const ScsMatrix *P,
     return SCS_NULL;
   }
 
+  /* The warm start, refinement and residual of scs_solve_lin_sys are SCS's
+   * shared routine around plain_solve, as for SCS's own direct solvers: its
+   * multiplies by K use SCS's products with A, P and diag_r (kept, not
+   * copied; SCS writes each new R into this same diag_r). */
+  if (SCS(lin_sys_shared_init)(&p->sh, A, P, diag_r, 0, plain_solve,
+                               SCS_NULL, SCS_NULL) != 0) {
+    scs_free_lin_sys_work(p);
+    return SCS_NULL;
+  }
+
   return p;
 }
 
-/* Solve the KKT system using cached LDL factors.
- * K(p,p) = L*D*L' => K = P'*L*D*L'*P.
- * Solution overwrites b. */
-scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
-                          scs_float tol) {
+/* The plain solve K x = b with the cached LDL factors, solution stored in b
+ * (s and tol unused: a direct solve).
+ * K(p,p) = L*D*L' => K = P'*L*D*L'*P. */
+static scs_int plain_solve(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                           scs_float tol) {
   scs_int n_plus_m = p->n + p->m;
   scs_int i;
+  (void)s;
+  (void)tol;
+
+  if (!p->L) {
+    /* no factors: the last factorization could not store L */
+    return -1;
+  }
 
   /* Permute: bp = b(perm) */
   for (i = 0; i < n_plus_m; i++) {
@@ -399,11 +489,29 @@ scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
   return 0;
 }
 
+/* The warm start, refinement and residual around plain_solve, with the
+ * semantics of scs_solve_lin_sys in scs/include/linsys.h (SCS 3.4.0): given
+ * s, the correction form s + K^{-1}(b - K s) if that residual is below
+ * ||b||_inf, else the plain solve; then up to max_refine_steps refinement
+ * steps toward tol; and the residual in *res if res is not SCS_NULL. */
+scs_int scs_solve_lin_sys(ScsLinSysWork *p, scs_float *b, const scs_float *s,
+                          scs_float tol, scs_int max_refine_steps,
+                          scs_float *res) {
+  return SCS(lin_sys_shared_solve)(&p->sh, p, b, s, tol, max_refine_steps,
+                                   res);
+}
+
 /* Update diagonal of R in the KKT matrix and refactorize.
  * Only the diagonal values change — the sparsity pattern is unchanged.
  * Despite this, matlab_ldl_factor recomputes the AMD permutation because
  * MATLAB's ldl() does not accept a pre-computed permutation (see comment
- * in matlab_ldl_factor for alternatives). */
+ * in matlab_ldl_factor for alternatives).
+ *
+ * Returns 0, or -1 if the factorization failed (ldl() raised an error, L
+ * could not be stored, or the inertia check failed), after printing why. The
+ * workspace can then take another update: SCS goes back to the previous R,
+ * writes it into diag_r and calls this again, which refactorizes from the
+ * KKT values written here. */
 scs_int scs_update_lin_sys_diag_r(ScsLinSysWork *p, const scs_float *diag_r) {
   scs_int i;
 
@@ -433,6 +541,7 @@ void scs_free_lin_sys_work(ScsLinSysWork *p) {
     scs_free(p->bp);
     scs_free(p->diag_r_idxs);
     scs_free(p->diag_p);
+    SCS(lin_sys_shared_free)(&p->sh);
     scs_free(p);
   }
 }
